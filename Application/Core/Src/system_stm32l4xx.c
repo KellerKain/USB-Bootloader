@@ -123,7 +123,12 @@
 /*!< Uncomment the following line if you need to relocate the vector table
      anywhere in Flash or Sram, else the vector table is kept at the automatic
      remap of boot address selected */
-/* #define USER_VECT_TAB_ADDRESS */
+/* The application lives at 0x08010000 (after the 64 KB bootloader), so its
+   vector table must be relocated there. The bootloader also sets VTOR before
+   jumping; setting it here too keeps the app correct when started directly
+   from a debugger. */
+#define USER_VECT_TAB_ADDRESS
+#define VECT_TAB_OFFSET         0x00010000U
 
 #if defined(USER_VECT_TAB_ADDRESS)
 /*!< Uncomment the following line if you need to relocate your vector Table

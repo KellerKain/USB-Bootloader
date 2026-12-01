@@ -99,6 +99,9 @@ void Error_Handler(void);
 #define LD2_GPIO_Port GPIOB
 
 /* USER CODE BEGIN Private defines */
+/* LD1 (green) on the Nucleo-L496ZG is wired to PC7. */
+#define LD1_Pin GPIO_PIN_7
+#define LD1_GPIO_Port GPIOC
 
 /* USER CODE END Private defines */
 
