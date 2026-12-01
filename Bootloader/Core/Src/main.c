@@ -22,7 +22,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include "usbd_core.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -32,7 +32,14 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+/* Start of the application region in flash (see Application/STM32L496xx_FLASH.ld). */
+#define APP_START_ADDRESS   0x08010000UL
 
+/* Valid initial stack pointer must point somewhere inside SRAM1/SRAM2
+   (0x20000000 - 0x2004FFFF on the STM32L496). Erased flash reads 0xFFFFFFFF,
+   which fails this check, so we never jump into an empty application slot. */
+#define SRAM_START          0x20000000UL
+#define SRAM_END            0x20050000UL
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -44,7 +51,7 @@
 UART_HandleTypeDef hlpuart1;
 
 /* USER CODE BEGIN PV */
-
+extern USBD_HandleTypeDef hUsbDeviceFS;   /* defined in USB_DEVICE/App/usb_device.c */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -52,7 +59,8 @@ void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_LPUART1_UART_Init(void);
 /* USER CODE BEGIN PFP */
-
+static uint8_t app_is_present(void);
+static void jump_to_application(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -98,6 +106,19 @@ int main(void)
        the stack pointer using the application's initial MSP value, and
        branch to the application's reset handler at 0x08010000 - this does
        not require a completed firmware transfer first. */
+    /* B1 on the Nucleo-L496ZG reads high while pressed. We poll the pin
+       (its EXTI interrupt is never enabled in the NVIC, so no ISR fires). */
+    if (HAL_GPIO_ReadPin(B1_GPIO_Port, B1_Pin) == GPIO_PIN_SET)
+    {
+      if (app_is_present())
+      {
+        jump_to_application();   /* does not return */
+      }
+      /* No valid application: blink LD3 (red) once as feedback. */
+      HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_SET);
+      HAL_Delay(200);
+      HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_RESET);
+    }
   }
 }
 
@@ -244,6 +265,69 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+
+/**
+  * @brief  Check that an application image is installed at APP_START_ADDRESS.
+  * @retval 1 if the first vector-table word looks like a valid stack pointer.
+  */
+static uint8_t app_is_present(void)
+{
+  uint32_t app_msp = *(volatile uint32_t *)APP_START_ADDRESS;
+  return (app_msp > SRAM_START) && (app_msp <= SRAM_END);
+}
+
+/**
+  * @brief  Hand the CPU over to the application at APP_START_ADDRESS.
+  *         The application's vector table starts with:
+  *           word 0: initial main stack pointer (MSP)
+  *           word 1: address of Reset_Handler
+  * @retval None (never returns)
+  */
+static void jump_to_application(void)
+{
+  uint32_t app_msp   = *(volatile uint32_t *)(APP_START_ADDRESS);
+  uint32_t app_reset = *(volatile uint32_t *)(APP_START_ADDRESS + 4U);
+
+  /* 1. Shut down everything the bootloader started, so the application
+        begins from a reset-like state. */
+  USBD_Stop(&hUsbDeviceFS);
+  USBD_DeInit(&hUsbDeviceFS);   /* also disables the OTG_FS interrupt */
+  HAL_RCC_DeInit();             /* back to MSI 4 MHz, PLL off */
+  HAL_DeInit();                 /* reset peripherals */
+
+  /* 2. Stop SysTick so its interrupt cannot fire mid-jump. */
+  SysTick->CTRL = 0;
+  SysTick->LOAD = 0;
+  SysTick->VAL  = 0;
+
+  /* 3. Disable interrupts and clear anything still enabled or pending. */
+  __disable_irq();
+  for (uint32_t i = 0; i < (sizeof(NVIC->ICER) / sizeof(NVIC->ICER[0])); i++)
+  {
+    NVIC->ICER[i] = 0xFFFFFFFFU;
+    NVIC->ICPR[i] = 0xFFFFFFFFU;
+  }
+
+  /* 4. Point the vector table at the application's table. */
+  SCB->VTOR = APP_START_ADDRESS;
+  __DSB();
+  __ISB();
+
+  /* 5. Load the application's stack pointer, re-enable interrupts
+        (the app expects them on, as after a real reset), and jump. */
+  __enable_irq();
+  /* Set MSP and branch in one asm block: once MSP changes, the compiler must
+     not touch the old stack frame (in Debug builds locals live there). */
+  __asm volatile (
+    "msr msp, %0 \n"
+    "bx  %1      \n"
+    :
+    : "r" (app_msp), "r" (app_reset)
+    : "memory"
+  );
+
+  while (1) { }   /* should never get here */
+}
 
 /* USER CODE END 4 */
 
