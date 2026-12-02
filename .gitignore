@@ -1,0 +1,13 @@
+
+# macOS files
+.DS_Store
+
+# Generated build files
+build/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Temporary flash verification
+flash_readback.bin

@@ -1,6 +1,10 @@
 #include "main.h"
+#include "ili9341.h"
+#include "gfx01m2_conf.h"
 
-#define FAST_BLINK 0   /* 0 = slow blink (original firmware), 1 = fast blink (updated firmware) */
+SPI_HandleTypeDef hspi1;
+
+#define FAST_BLINK 0
 
 #if FAST_BLINK
 #define BLINK_DELAY_MS 100
@@ -10,41 +14,110 @@
 
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
+static void MX_SPI1_Init(void);
 
 int main(void)
 {
-  HAL_Init();
-  SystemClock_Config();
-  MX_GPIO_Init();
+    HAL_Init();
+    SystemClock_Config();
+    MX_GPIO_Init();
+    MX_SPI1_Init();
 
-  while (1)
-  {
-    HAL_GPIO_TogglePin(LD1_GPIO_Port, LD1_Pin);
-    HAL_Delay(BLINK_DELAY_MS);
-  }
+    // Initialize LCD
+    ILI9341_Init(&hspi1);
+    ILI9341_FillScreen(ILI9341_COLOR_BLACK);
+
+    // Display title
+    ILI9341_DrawString(30, 20, "USB BOOTLOADER",
+        ILI9341_COLOR_WHITE, ILI9341_COLOR_BLACK, 2);
+
+    ILI9341_DrawHLine(10, 50, 220, ILI9341_COLOR_WHITE);
+
+    // Display firmware version
+    ILI9341_DrawString(21, 100, "VERSION 2.0",
+        ILI9341_COLOR_CYAN, ILI9341_COLOR_BLACK, 3);
+
+    // Display application status
+    ILI9341_DrawString(24, 160, "FIRMWARE UPDATED",
+        ILI9341_COLOR_CYAN, ILI9341_COLOR_BLACK, 2);
+
+    // Display project information
+    ILI9341_DrawString(30, 270, "ECGR 4101 - LAB 3",
+        ILI9341_COLOR_WHITE, ILI9341_COLOR_BLACK, 2);
+
+    while (1)
+    {
+        HAL_GPIO_TogglePin(LD2_GPIO_Port, LD2_Pin);
+        HAL_Delay(100);
+    }
 }
 
 void SystemClock_Config(void)
 {
-  /* This minimal application intentionally skips configuring the PLL and
-     simply runs on the MCU's default reset clock (MSI). HAL_Delay() is
-     still timed correctly against whatever clock is actually running, so
-     the blink rate above is accurate regardless. */
 }
 
 static void MX_GPIO_Init(void)
 {
   GPIO_InitTypeDef GPIO_InitStruct = {0};
 
-  __HAL_RCC_GPIOD_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
 
-  HAL_GPIO_WritePin(LD1_GPIO_Port, LD1_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_RESET);
 
-  GPIO_InitStruct.Pin   = LD1_Pin;
+  GPIO_InitStruct.Pin   = LD2_Pin;
   GPIO_InitStruct.Mode  = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull  = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(LD1_GPIO_Port, &GPIO_InitStruct);
+
+  HAL_GPIO_Init(LD2_GPIO_Port, &GPIO_InitStruct);
+
+  // Enable GPIO and SPI1 clocks
+__HAL_RCC_GPIOA_CLK_ENABLE();
+__HAL_RCC_SPI1_CLK_ENABLE();
+
+  // Set LCD control pins to their initial states
+  HAL_GPIO_WritePin(GPIOA, LCD_CS_Pin | LCD_RESET_Pin, GPIO_PIN_SET);
+  HAL_GPIO_WritePin(GPIOB, LCD_DC_Pin, GPIO_PIN_RESET);
+
+  // Configure LCD CS and RESET pins
+  GPIO_InitStruct.Pin = LCD_CS_Pin | LCD_RESET_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+  // Configure LCD DC pin
+  GPIO_InitStruct.Pin = LCD_DC_Pin;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+  // Configure SPI1 pins
+  GPIO_InitStruct.Pin = GPIO_PIN_5 | GPIO_PIN_6 | GPIO_PIN_7;
+  GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+  GPIO_InitStruct.Alternate = GPIO_AF5_SPI1;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+}
+
+static void MX_SPI1_Init(void)
+{
+    hspi1.Instance = SPI1;
+    hspi1.Init.Mode = SPI_MODE_MASTER;
+    hspi1.Init.Direction = SPI_DIRECTION_2LINES;
+    hspi1.Init.DataSize = SPI_DATASIZE_8BIT;
+    hspi1.Init.CLKPolarity = SPI_POLARITY_LOW;
+    hspi1.Init.CLKPhase = SPI_PHASE_1EDGE;
+    hspi1.Init.NSS = SPI_NSS_SOFT;
+    hspi1.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_8;
+    hspi1.Init.FirstBit = SPI_FIRSTBIT_MSB;
+    hspi1.Init.TIMode = SPI_TIMODE_DISABLE;
+    hspi1.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
+    hspi1.Init.CRCPolynomial = 7;
+
+    if (HAL_SPI_Init(&hspi1) != HAL_OK)
+    {
+        Error_Handler();
+    }
 }
 
 void Error_Handler(void)
