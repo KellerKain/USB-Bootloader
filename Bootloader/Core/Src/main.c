@@ -22,7 +22,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include "usbd_cdc_if.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -32,7 +32,12 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
+#define APP_ADDRESS 0x08010000U
+#define APP_MAX_SIZE (960U * 1024U)
+#define APP_END_ADDRESS (APP_ADDRESS + APP_MAX_SIZE)
+#define APP_PAGE_SIZE 2048U
+#define APP_START_PAGE 32U
+#define APP_PAGE_COUNT 480U
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -44,7 +49,20 @@
 UART_HandleTypeDef hlpuart1;
 
 /* USER CODE BEGIN PV */
+extern uint8_t usbBuffer[];
+extern volatile uint32_t usbLength;
+extern volatile uint8_t usbDataReady;
+extern USBD_HandleTypeDef hUsbDeviceFS;
 
+uint32_t firmwareSize = 0;
+uint32_t bytesReceived = 0;
+uint8_t headerBytes = 0;
+uint8_t updateMode = 0;
+uint8_t transferComplete = 0;
+
+uint32_t flashAddress = APP_ADDRESS;
+uint8_t flashBuffer[8];
+uint8_t flashBufferIndex = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -52,7 +70,9 @@ void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_LPUART1_UART_Init(void);
 /* USER CODE BEGIN PFP */
-
+static HAL_StatusTypeDef EraseApplicationFlash(void);
+static HAL_StatusTypeDef ProgramFlashDoubleWord(void);
+static void JumpToApplication(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -86,6 +106,100 @@ int main(void)
        (for example, a shared buffer and a flag), or do your flash
        programming directly from within that callback instead. Either way,
        figure out how you'll recognize when the full image has arrived. */
+   if (usbDataReady)
+{
+    for (uint32_t i = 0; i < usbLength; i++)
+    {
+        // Receive the 4-byte firmware size
+        if (headerBytes < 4)
+        {
+            firmwareSize |= ((uint32_t)usbBuffer[i]
+                            << (8 * headerBytes));
+
+            headerBytes++;
+
+            if (headerBytes == 4)
+            {
+                if (firmwareSize > 0 && firmwareSize <= APP_MAX_SIZE)
+                {
+                    transferComplete = 0;
+
+                    if (EraseApplicationFlash() == HAL_OK)
+                    {
+                        updateMode = 1;
+                        bytesReceived = 0;
+                        flashAddress = APP_ADDRESS;
+                        flashBufferIndex = 0;
+                    }
+                    else
+                    {
+                        updateMode = 0;
+                        HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_SET);
+                        break;
+                    }
+                }
+                else
+                {
+                    firmwareSize = 0;
+                    headerBytes = 0;
+                    break;
+                }
+            }
+        }
+        else if (updateMode)
+        {
+            // Store incoming firmware bytes
+            flashBuffer[flashBufferIndex++] = usbBuffer[i];
+            bytesReceived++;
+
+            // Program every 8 bytes
+            if (flashBufferIndex == 8)
+            {
+                if (ProgramFlashDoubleWord() != HAL_OK)
+                {
+                    HAL_FLASH_Lock();
+                    updateMode = 0;
+                    HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_SET);
+                    break;
+                }
+            }
+
+            // Check if the transfer is complete
+            if (bytesReceived == firmwareSize)
+            {
+                // Pad any remaining bytes
+                if (flashBufferIndex > 0)
+                {
+                    while (flashBufferIndex < 8)
+                    {
+                        flashBuffer[flashBufferIndex++] = 0xFF;
+                    }
+
+                    if (ProgramFlashDoubleWord() != HAL_OK)
+                    {
+                        HAL_FLASH_Lock();
+                        updateMode = 0;
+                        HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_SET);
+                        break;
+                    }
+                }
+
+                // Lock flash after programming
+                HAL_FLASH_Lock();
+
+                transferComplete = 1;
+                updateMode = 0;
+
+                HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_SET);
+            }
+        }
+    }
+
+    usbLength = 0;
+    usbDataReady = 0;
+
+    USBD_CDC_ReceivePacket(&hUsbDeviceFS);
+}
 
     /* TODO (Requirement 2): Once you have erased the application's flash
        region and accumulated a full aligned double word of incoming bytes,
@@ -98,6 +212,13 @@ int main(void)
        the stack pointer using the application's initial MSP value, and
        branch to the application's reset handler at 0x08010000 - this does
        not require a completed firmware transfer first. */
+       if (HAL_GPIO_ReadPin(B1_GPIO_Port, B1_Pin) == GPIO_PIN_SET)
+{
+    if (!updateMode && (transferComplete || headerBytes == 0))
+    {
+        JumpToApplication();
+    }
+}
   }
 }
 
@@ -244,7 +365,140 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+static HAL_StatusTypeDef EraseApplicationFlash(void)
+{
+    FLASH_EraseInitTypeDef erase = {0};
+    uint32_t pageError = 0;
 
+    // Make sure dual-bank mode is enabled
+    if ((FLASH->OPTR & FLASH_OPTR_DUALBANK) == 0)
+    {
+        return HAL_ERROR;
+    }
+
+    // Unlock flash memory
+    if (HAL_FLASH_Unlock() != HAL_OK)
+    {
+        return HAL_ERROR;
+    }
+
+    // Erase application pages in Bank 1
+    erase.TypeErase = FLASH_TYPEERASE_PAGES;
+    erase.Banks = FLASH_BANK_1;
+    erase.Page = APP_START_PAGE;
+    erase.NbPages = 224;
+
+    if (HAL_FLASHEx_Erase(&erase, &pageError) != HAL_OK)
+    {
+        HAL_FLASH_Lock();
+        return HAL_ERROR;
+    }
+
+    // Erase application pages in Bank 2
+    erase.Banks = FLASH_BANK_2;
+    erase.Page = 0;
+    erase.NbPages = 256;
+
+    if (HAL_FLASHEx_Erase(&erase, &pageError) != HAL_OK)
+    {
+        HAL_FLASH_Lock();
+        return HAL_ERROR;
+    }
+
+    return HAL_OK;
+}
+
+static HAL_StatusTypeDef ProgramFlashDoubleWord(void)
+{
+    uint64_t data = 0;
+
+    // Make sure we stay inside application memory
+    if (flashAddress < APP_ADDRESS ||
+        flashAddress > APP_END_ADDRESS - 8U ||
+        (flashAddress % 8U) != 0)
+    {
+        return HAL_ERROR;
+    }
+
+    // Combine 8 bytes into one 64-bit value
+    for (uint32_t i = 0; i < 8; i++)
+    {
+        data |= ((uint64_t)flashBuffer[i] << (8 * i));
+    }
+
+    // Write the double word to flash
+    if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_DOUBLEWORD,
+                          flashAddress, data) != HAL_OK)
+    {
+        return HAL_ERROR;
+    }
+
+    // Move to the next address
+    flashAddress += 8;
+    flashBufferIndex = 0;
+
+    return HAL_OK;
+}
+
+static void JumpToApplication(void)
+{
+    uint32_t appStack = *(volatile uint32_t *)APP_ADDRESS;
+    uint32_t appReset = *(volatile uint32_t *)(APP_ADDRESS + 4U);
+
+    // Check that the application has a valid stack pointer
+    if (appStack <= 0x20000000U || appStack > 0x20040000U)
+    {
+        return;
+    }
+
+    // Check that the reset handler is inside application flash
+    if (appReset < APP_ADDRESS || appReset >= APP_END_ADDRESS ||
+        (appReset & 1U) == 0U)
+    {
+        return;
+    }
+
+    // Shut down USB and reset peripherals
+    USBD_DeInit(&hUsbDeviceFS);
+    HAL_RCC_DeInit();
+    HAL_DeInit();
+
+    // Disable interrupts
+    __disable_irq();
+
+    // Stop SysTick
+    SysTick->CTRL = 0;
+    SysTick->LOAD = 0;
+    SysTick->VAL = 0;
+
+    // Clear enabled and pending interrupts
+    for (uint32_t i = 0; i < 8; i++)
+    {
+        NVIC->ICER[i] = 0xFFFFFFFFU;
+        NVIC->ICPR[i] = 0xFFFFFFFFU;
+    }
+
+    SCB->ICSR = SCB_ICSR_PENDSTCLR_Msk |
+                SCB_ICSR_PENDSVCLR_Msk;
+
+    // Relocate the interrupt vector table
+    SCB->VTOR = APP_ADDRESS;
+
+    __DSB();
+    __ISB();
+
+    // Set the application stack pointer and jump
+    __asm volatile (
+        "msr msp, %0\n"
+        "cpsie i\n"
+        "bx %1\n"
+        :
+        : "r" (appStack), "r" (appReset)
+        : "memory"
+    );
+
+    __builtin_unreachable();
+}
 /* USER CODE END 4 */
 
 /**
