@@ -11,3 +11,7 @@ __pycache__/
 
 # Temporary flash verification
 flash_readback.bin
+
+
+.venv
+.vscode
