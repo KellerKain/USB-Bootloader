@@ -3,20 +3,26 @@
 Protocol (must match Bootloader/Core/Src/main.c):
     PC  -> board : 4-byte little-endian image size
     board -> PC  : 'R' once the application flash region is erased
-    PC  -> board : raw .bin bytes
-    board -> PC  : 'K' when every byte is programmed ('E' on any error)
+    PC  -> board : packets of  seq(2) | len(2) | data(<=256) | crc32(4)
+    board -> PC  : 'A' (good, programmed) or 'N' (bad, resend) per packet
+    board -> PC  : 'K' after the last packet ('E' on a flash error)
+
+Each packet is resent (up to MAX_TRIES times) on 'N' or if no reply
+arrives within ACK_TIMEOUT_S.
 
 Usage:
     python send_firmware.py 1                 # Firmware/firmware_v1.bin (slow blink)
     python send_firmware.py 2                 # Firmware/firmware_v2.bin (fast blink)
     python send_firmware.py path/to/app.bin   # any image
     python send_firmware.py 2 --port COM5     # skip auto-detection
+    python send_firmware.py 2 --corrupt-chunk 10   # test: break chunk 10 once
 """
 
 import argparse
 import struct
 import sys
 import time
+import zlib
 from pathlib import Path
 
 import serial
@@ -28,13 +34,17 @@ BOOTLOADER_VID = 0x0483
 BOOTLOADER_PID = 0x5740
 
 APP_MAX_SIZE = 960 * 1024
-CHUNK_SIZE = 64          # one USB full-speed bulk packet
+CHUNK_SIZE = 256         # must match CHUNK_MAX in the bootloader
 ERASE_TIMEOUT_S = 30     # 480 page erases take roughly 10-12 s
+ACK_TIMEOUT_S = 1        # longer than the bootloader's 100 ms idle timeout
+MAX_TRIES = 5
 DONE_TIMEOUT_S = 10
 
 STATUS_READY = b"R"
 STATUS_DONE = b"K"
 STATUS_ERROR = b"E"
+STATUS_ACK = b"A"
+STATUS_NAK = b"N"
 
 FIRMWARE_DIR = Path(__file__).resolve().parent.parent / "Firmware"
 
@@ -68,10 +78,18 @@ def wait_for_status(ser: serial.Serial, timeout_s: float) -> bytes:
     return reply
 
 
+def build_packet(seq: int, data: bytes) -> bytes:
+    header = struct.pack("<HH", seq, len(data))
+    crc = zlib.crc32(header + data)
+    return header + data + struct.pack("<I", crc)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Send firmware to the USB bootloader")
     parser.add_argument("image", help="1, 2, or a path to a .bin file")
     parser.add_argument("--port", help="serial port, e.g. COM5 (default: auto-detect)")
+    parser.add_argument("--corrupt-chunk", type=int, metavar="N",
+                        help="test: flip a bit in chunk N on its first send")
     args = parser.parse_args()
 
     image_path = resolve_image(args.image)
@@ -106,14 +124,40 @@ def main() -> int:
             return 1
         print(f" done ({time.monotonic() - start:.1f} s)")
 
-        # 2. Stream the image. The bootloader NAKs USB packets while it is
-        #    programming, so writes block naturally instead of overrunning it.
+        # 2. Send the image one packet at a time and wait for an ACK
         start = time.monotonic()
-        for offset in range(0, size, CHUNK_SIZE):
-            ser.write(firmware[offset:offset + CHUNK_SIZE])
+        retries = 0
+        for seq, offset in enumerate(range(0, size, CHUNK_SIZE)):
+            packet = build_packet(seq, firmware[offset:offset + CHUNK_SIZE])
+
+            for attempt in range(1, MAX_TRIES + 1):
+                to_send = packet
+                if seq == args.corrupt_chunk and attempt == 1:
+                    corrupted = bytearray(packet)
+                    corrupted[4] ^= 0x01        # first data byte
+                    to_send = bytes(corrupted)
+
+                ser.reset_input_buffer()        # drop any stale reply
+                ser.write(to_send)
+                try:
+                    reply = wait_for_status(ser, ACK_TIMEOUT_S)
+                except TimeoutError:
+                    reply = None
+
+                if reply == STATUS_ACK:
+                    break
+                if reply == STATUS_ERROR:
+                    print(f"\nBootloader reported a flash error on chunk {seq}.")
+                    return 1
+                retries += 1
+                reason = "NAK" if reply == STATUS_NAK else "timeout"
+                print(f"\nChunk {seq}: {reason} on attempt {attempt}/{MAX_TRIES}")
+            else:
+                print(f"\nChunk {seq} failed {MAX_TRIES} times, giving up.")
+                return 1
+
             sent = min(offset + CHUNK_SIZE, size)
             print(f"\rSent {sent}/{size} bytes", end="", flush=True)
-        ser.flush()
 
         # 3. Wait for the final status
         try:
@@ -124,7 +168,7 @@ def main() -> int:
         if reply != STATUS_DONE:
             print(f"\nBootloader reported an error while programming (reply {reply!r}).")
             return 1
-        print(f"\nProgrammed in {time.monotonic() - start:.1f} s.")
+        print(f"\nProgrammed in {time.monotonic() - start:.1f} s, {retries} retries.")
 
     print("Update complete. Press the blue USER button to start the application.")
     return 0
