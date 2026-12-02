@@ -1,178 +1,120 @@
-"""Send an application image to the STM32 USB CDC bootloader.
-
-Protocol (must match Bootloader/Core/Src/main.c):
-    PC  -> board : 4-byte little-endian image size
-    board -> PC  : 'R' once the application flash region is erased
-    PC  -> board : packets of  seq(2) | len(2) | data(<=256) | crc32(4)
-    board -> PC  : 'A' (good, programmed) or 'N' (bad, resend) per packet
-    board -> PC  : 'K' after the last packet ('E' on a flash error)
-
-Each packet is resent (up to MAX_TRIES times) on 'N' or if no reply
-arrives within ACK_TIMEOUT_S.
-
-Usage:
-    python send_firmware.py 1                 # Firmware/firmware_v1.bin (slow blink)
-    python send_firmware.py 2                 # Firmware/firmware_v2.bin (fast blink)
-    python send_firmware.py path/to/app.bin   # any image
-    python send_firmware.py 2 --port COM5     # skip auto-detection
-    python send_firmware.py 2 --corrupt-chunk 10   # test: break chunk 10 once
-"""
-
 import argparse
 import struct
 import sys
 import time
 import zlib
-from pathlib import Path
-
 import serial
-from serial.tools import list_ports
 
-# USB IDs the CubeMX CDC device enumerates with (STMicroelectronics Virtual COM Port).
-# The ST-LINK's own VCP uses the same vendor ID but a different product ID.
-BOOTLOADER_VID = 0x0483
-BOOTLOADER_PID = 0x5740
+CHUNK_MAX = 256
+MAX_RETRIES = 5
 
-APP_MAX_SIZE = 960 * 1024
-CHUNK_SIZE = 256         # must match CHUNK_MAX in the bootloader
-ERASE_TIMEOUT_S = 30     # 480 page erases take roughly 10-12 s
-ACK_TIMEOUT_S = 1        # longer than the bootloader's 100 ms idle timeout
-MAX_TRIES = 5
-DONE_TIMEOUT_S = 10
-
-STATUS_READY = b"R"
-STATUS_DONE = b"K"
-STATUS_ERROR = b"E"
-STATUS_ACK = b"A"
-STATUS_NAK = b"N"
-
-FIRMWARE_DIR = Path(__file__).resolve().parent.parent / "Firmware"
+BL_STATUS_READY = b"R"
+BL_STATUS_DONE  = b"K"
+BL_STATUS_ERROR = b"E"
+BL_STATUS_ACK   = b"A"
+BL_STATUS_NAK   = b"N"
 
 
-def resolve_image(arg: str) -> Path:
-    if arg in ("1", "2"):
-        return FIRMWARE_DIR / f"firmware_v{arg}.bin"
-    return Path(arg)
+def read_status(ser: serial.Serial, timeout: float = 1.0) -> bytes:
+    """Read a single status byte from the bootloader within timeout."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        data = ser.read(1)
+        if data:
+            return data
+    return b""
 
 
-def find_port() -> str:
-    matches = [p for p in list_ports.comports()
-               if p.vid == BOOTLOADER_VID and p.pid == BOOTLOADER_PID]
-    if len(matches) == 1:
-        return matches[0].device
-    if not matches:
-        print("Bootloader COM port not found. Is the board running the bootloader")
-        print("with the USB OTG (user USB) port connected? Available ports:")
-    else:
-        print("Several bootloader ports found; pick one with --port:")
-    for p in list_ports.comports():
-        print(f"  {p.device}: {p.description} [{p.hwid}]")
-    sys.exit(1)
+def send_firmware(port: str, baudrate: int, bin_path: str, corrupt_test: bool = False) -> None:
+    with open(bin_path, "rb") as f:
+        firmware = bytearray(f.read())
 
+    image_size = len(firmware)
+    if image_size == 0:
+        raise ValueError("Firmware file is empty.")
 
-def wait_for_status(ser: serial.Serial, timeout_s: float) -> bytes:
-    ser.timeout = timeout_s
-    reply = ser.read(1)
-    if not reply:
-        raise TimeoutError
-    return reply
+    # Compute whole-image IEEE 802.3 CRC-32 over the raw .bin bytes
+    image_crc = zlib.crc32(firmware) & 0xFFFFFFFF
+    print(f"Loaded {bin_path}: {image_size} bytes | Image CRC32: 0x{image_crc:08X}")
 
+    # Optional test flag: flip a bit in the payload AFTER computing image_crc
+    # so packet CRCs still pass, testing the bootloader's final flash read-back check
+    if corrupt_test:
+        print("WARNING: --corrupt-test enabled, flipping 1 bit in payload...")
+        firmware[0] ^= 0x01
 
-def build_packet(seq: int, data: bytes) -> bytes:
-    header = struct.pack("<HH", seq, len(data))
-    crc = zlib.crc32(header + data)
-    return header + data + struct.pack("<I", crc)
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Send firmware to the USB bootloader")
-    parser.add_argument("image", help="1, 2, or a path to a .bin file")
-    parser.add_argument("--port", help="serial port, e.g. COM5 (default: auto-detect)")
-    parser.add_argument("--corrupt-chunk", type=int, metavar="N",
-                        help="test: flip a bit in chunk N on its first send")
-    args = parser.parse_args()
-
-    image_path = resolve_image(args.image)
-    if not image_path.is_file():
-        print(f"Image not found: {image_path}")
-        return 1
-
-    firmware = image_path.read_bytes()
-    size = len(firmware)
-    if size == 0 or size > APP_MAX_SIZE:
-        print(f"Invalid image size: {size} bytes (max {APP_MAX_SIZE})")
-        return 1
-
-    port = args.port or find_port()
-    print(f"Image : {image_path.name} ({size} bytes)")
-    print(f"Port  : {port}")
-
-    with serial.Serial(port, 115200, timeout=1, write_timeout=5) as ser:
+    with serial.Serial(port, baudrate=baudrate, timeout=0.1) as ser:
         ser.reset_input_buffer()
+        ser.reset_output_buffer()
 
-        # 1. Size header, then wait for the erase to finish
-        ser.write(struct.pack("<I", size))
-        print("Erasing application flash...", end="", flush=True)
-        start = time.monotonic()
-        try:
-            reply = wait_for_status(ser, ERASE_TIMEOUT_S)
-        except TimeoutError:
-            print("\nNo reply from bootloader. Press RESET on the board and try again.")
-            return 1
-        if reply != STATUS_READY:
-            print(f"\nBootloader rejected the transfer (reply {reply!r}).")
-            return 1
-        print(f" done ({time.monotonic() - start:.1f} s)")
+        # 1. Send 8-byte little-endian header: [image_size (4B)][image_crc32 (4B)]
+        header = struct.pack("<II", image_size, image_crc)
+        ser.write(header)
+        ser.flush()
 
-        # 2. Send the image one packet at a time and wait for an ACK
-        start = time.monotonic()
-        retries = 0
-        for seq, offset in enumerate(range(0, size, CHUNK_SIZE)):
-            packet = build_packet(seq, firmware[offset:offset + CHUNK_SIZE])
+        # 2. Wait for 'R' (flash erase of 480 pages can take several seconds)
+        print("Erasing application flash...")
+        status = read_status(ser, timeout=15.0)
+        if status != BL_STATUS_READY:
+            raise RuntimeError(f"Expected 'R' after header, got {status!r}")
+        print("Bootloader ready ('R'). Sending packets...")
 
-            for attempt in range(1, MAX_TRIES + 1):
-                to_send = packet
-                if seq == args.corrupt_chunk and attempt == 1:
-                    corrupted = bytearray(packet)
-                    corrupted[4] ^= 0x01        # first data byte
-                    to_send = bytes(corrupted)
+        # 3. Send firmware in chunks of up to 256 bytes
+        seq = 0
+        offset = 0
+        while offset < image_size:
+            chunk = bytes(firmware[offset : offset + CHUNK_MAX])
+            pkt_header = struct.pack("<HH", seq, len(chunk))
+            pkt_crc = zlib.crc32(pkt_header + chunk) & 0xFFFFFFFF
+            packet = pkt_header + chunk + struct.pack("<I", pkt_crc)
 
-                ser.reset_input_buffer()        # drop any stale reply
-                ser.write(to_send)
-                try:
-                    reply = wait_for_status(ser, ACK_TIMEOUT_S)
-                except TimeoutError:
-                    reply = None
+            for attempt in range(1, MAX_RETRIES + 1):
+                ser.write(packet)
+                ser.flush()
 
-                if reply == STATUS_ACK:
+                reply = read_status(ser, timeout=1.0)
+                if reply == BL_STATUS_ACK:
                     break
-                if reply == STATUS_ERROR:
-                    print(f"\nBootloader reported a flash error on chunk {seq}.")
-                    return 1
-                retries += 1
-                reason = "NAK" if reply == STATUS_NAK else "timeout"
-                print(f"\nChunk {seq}: {reason} on attempt {attempt}/{MAX_TRIES}")
+                elif reply == BL_STATUS_ERROR:
+                    raise RuntimeError(f"Bootloader reported fatal flash error ('E') on seq {seq}")
+                else:
+                    print(f"  Chunk {seq} failed (reply={reply!r}), retry {attempt}/{MAX_RETRIES}...")
+                    time.sleep(0.12)  # Exceed PKT_IDLE_TIMEOUT_MS (100 ms) so MCU resets partial buffer
             else:
-                print(f"\nChunk {seq} failed {MAX_TRIES} times, giving up.")
-                return 1
+                raise RuntimeError(f"Failed to send chunk {seq} after {MAX_RETRIES} retries.")
 
-            sent = min(offset + CHUNK_SIZE, size)
-            print(f"\rSent {sent}/{size} bytes", end="", flush=True)
+            offset += len(chunk)
+            seq = (seq + 1) & 0xFFFF
 
-        # 3. Wait for the final status
-        try:
-            reply = wait_for_status(ser, DONE_TIMEOUT_S)
-        except TimeoutError:
-            print("\nNo completion reply from bootloader.")
-            return 1
-        if reply != STATUS_DONE:
-            print(f"\nBootloader reported an error while programming (reply {reply!r}).")
-            return 1
-        print(f"\nProgrammed in {time.monotonic() - start:.1f} s, {retries} retries.")
+            if seq % 32 == 0 or offset == image_size:
+                pct = (offset * 100) // image_size
+                print(f"  Progress: {offset}/{image_size} bytes ({pct}%)")
 
-    print("Update complete. Press the blue USER button to start the application.")
-    return 0
+        # 4. Read final whole-image flash verification result ('K' or 'E')
+        print("Verifying full image CRC in flash...")
+        final_status = read_status(ser, timeout=5.0)
+        if final_status == BL_STATUS_DONE:
+            print("SUCCESS ('K'): Firmware programmed and whole-image CRC-32 verified!")
+        elif final_status == BL_STATUS_ERROR:
+            raise RuntimeError("VERIFICATION FAILED ('E'): Flash CRC-32 mismatch or metadata write failed!")
+        else:
+            raise RuntimeError(f"Unexpected final status from bootloader: {final_status!r}")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    parser = argparse.ArgumentParser(description="Send firmware to STM32 USB CDC bootloader.")
+    parser.add_argument("port", help="Serial port (e.g. COM5 or /dev/ttyACM0)")
+    parser.add_argument("bin_file", help="Path to compiled firmware .bin file")
+    parser.add_argument("-b", "--baudrate", type=int, default=115200, help="Baud rate (default: 115200)")
+    parser.add_argument(
+        "--corrupt-test",
+        action="store_true",
+        help="Flip 1 bit after computing whole-image CRC to verify bootloader rejects bad flash",
+    )
+    args = parser.parse_args()
+
+    try:
+        send_firmware(args.port, args.baudrate, args.bin_file, args.corrupt_test)
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
