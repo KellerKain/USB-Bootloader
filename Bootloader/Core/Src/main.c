@@ -27,31 +27,43 @@
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
-
+typedef struct {
+    uint32_t magic;
+    uint32_t size;
+    uint32_t crc;
+    uint32_t reserved;
+} AppMetadata_t;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define APP_ADDRESS 0x08010000U
-#define APP_MAX_SIZE (960U * 1024U)
-#define APP_END_ADDRESS (APP_ADDRESS + APP_MAX_SIZE)
-#define APP_PAGE_SIZE 2048U
-#define APP_START_PAGE 32U
-#define APP_PAGE_COUNT 480U
+#define APP_ADDRESS         0x08010000U
+#define APP_PAGE_SIZE       2048U
+#define APP_START_PAGE      32U
+/* Reserve the last 2 KB page of Bank 2 (Page 255) for persistent metadata */
+#define META_PAGE_BANK2     255U
+#define META_ADDRESS        0x080FF800U
+#define META_MAGIC          0x424C4F4BU   /* "BLOK" */
+
+#define APP_MAX_SIZE        (META_ADDRESS - APP_ADDRESS)
+#define APP_END_ADDRESS     META_ADDRESS
 
 /* One-byte status replies sent back to the PC over the CDC port */
-#define BL_STATUS_READY 'R'   /* app region erased, send the image  */
-#define BL_STATUS_DONE  'K'   /* whole image programmed             */
-#define BL_STATUS_ERROR 'E'   /* bad size, erase or program failure */
-#define BL_STATUS_ACK   'A'   /* chunk passed CRC/seq check, programmed */
-#define BL_STATUS_NAK   'N'   /* chunk rejected, PC should resend it    */
+#define BL_STATUS_READY 'R'   /* app region erased, send the image       */
+#define BL_STATUS_DONE  'K'   /* whole image programmed and CRC verified */
+#define BL_STATUS_ERROR 'E'   /* bad size, erase/program/CRC failure     */
+#define BL_STATUS_ACK   'A'   /* chunk passed CRC/seq check, programmed  */
+#define BL_STATUS_NAK   'N'   /* chunk rejected, PC should resend it     */
+
+/* Transfer header: size (4) | image_crc32 (4), little-endian */
+#define UPDATE_HEADER_SIZE  8U
 
 /* Bonus C packet: seq (2) | len (2) | data (len) | crc32 (4), little-endian.
    CHUNK_MAX is a multiple of 8 so every chunk but the last fills whole
    double words. */
-#define CHUNK_MAX          256U
-#define PKT_HEADER_SIZE    4U
-#define PKT_CRC_SIZE       4U
+#define CHUNK_MAX           256U
+#define PKT_HEADER_SIZE     4U
+#define PKT_CRC_SIZE        4U
 #define PKT_IDLE_TIMEOUT_MS 100U   /* drop a half-received packet after this */
 /* USER CODE END PD */
 
@@ -70,11 +82,11 @@ extern volatile uint8_t usbDataReady;
 extern USBD_HandleTypeDef hUsbDeviceFS;
 
 uint32_t firmwareSize = 0;
+uint32_t expectedImageCrc = 0;
 uint32_t bytesReceived = 0;
 uint8_t headerBytes = 0;
 uint8_t updateMode = 0;
-uint8_t appImageIncomplete = 0;   /* set once the app region is erased, cleared
-                                     when a full image has been written */
+uint8_t appImageValid = 0;      /* 1 only when stored flash image passes CRC-32 */
 
 uint32_t flashAddress = APP_ADDRESS;
 uint8_t flashBuffer[8];
@@ -95,6 +107,8 @@ static void MX_LPUART1_UART_Init(void);
 /* USER CODE BEGIN PFP */
 static HAL_StatusTypeDef EraseApplicationFlash(void);
 static HAL_StatusTypeDef ProgramFlashDoubleWord(void);
+static HAL_StatusTypeDef WriteAppMetadata(uint32_t size, uint32_t crc);
+static uint8_t VerifyStoredApplication(void);
 static void JumpToApplication(void);
 static void ResetTransferState(void);
 static void ReportStatus(uint8_t status);
@@ -119,17 +133,37 @@ int main(void)
   MX_USB_DEVICE_Init();   /* Starts USB enumeration - your laptop will show a new
                               virtual COM port once this call returns. */
 
+  /* Check if a valid firmware image is already installed in flash */
+  if (VerifyStoredApplication())
+  {
+    appImageValid = 1;
+    HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_SET);
+  }
+  else
+  {
+    appImageValid = 0;
+    /* Signal via LD3 if metadata exists (meaning an image was previously
+       flashed, so flash is either corrupted or partially written) */
+    const AppMetadata_t *meta = (const AppMetadata_t *)META_ADDRESS;
+    if (meta->magic != 0xFFFFFFFFU)
+    {
+      HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_SET);
+    }
+  }
+
   /* Update protocol (see Python_Sender/send_firmware.py):
-       1. PC sends the image size as a 4-byte little-endian integer.
-       2. Bootloader erases the 480 application pages, replies 'R'.
-       3. PC sends the image as packets of up to 256 bytes, each with a
-          sequence number and CRC-32 (Bonus C). The bootloader checks the
-          packet BEFORE touching flash, then programs it and replies 'A',
-          or replies 'N' so the PC resends it.
-       4. After the last chunk (padded with 0xFF) the bootloader replies 'K'
-          and turns LD2 on. A flash failure replies 'E' and turns LD3 on.
+     1. PC sends an 8-byte little-endian header: [image_size (4B)][image_crc32 (4B)].
+     2. Bootloader erases the 479 application pages + metadata page, replies 'R'.
+     3. PC sends the image as packets of up to 256 bytes, each with a
+        sequence number and CRC-32 (Bonus C). The bootloader checks the
+        packet BEFORE touching flash, then programs it and replies 'A',
+        or replies 'N' so the PC resends it.
+     4. After the last chunk, the bootloader recomputes CRC-32 across the
+        entire written flash image. If it matches expectedImageCrc, it writes
+        persistent metadata, turns LD2 on, and replies 'K'. If it mismatches
+        or flash fails, it turns LD3 on and replies 'E'.
      The bootloader idles here until either a transfer starts or the User
-     button (B1) is pressed, which launches the installed application. */
+     button (B1) is pressed, which launches a verified application. */
 
   while (1)
   {
@@ -140,27 +174,36 @@ int main(void)
     {
       for (uint32_t i = 0; i < usbLength; i++)
       {
-        if (headerBytes < 4)
+        if (headerBytes < UPDATE_HEADER_SIZE)
         {
-          /* Start of transfer: 4-byte little-endian image size */
-          firmwareSize |= ((uint32_t)usbBuffer[i] << (8 * headerBytes));
+          if (headerBytes < 4U)
+          {
+            /* Bytes 0..3: 4-byte little-endian image size */
+            firmwareSize |= ((uint32_t)usbBuffer[i] << (8U * headerBytes));
+          }
+          else
+          {
+            /* Bytes 4..7: 4-byte little-endian whole-image CRC-32 */
+            expectedImageCrc |= ((uint32_t)usbBuffer[i] << (8U * (headerBytes - 4U)));
+          }
           headerBytes++;
 
-          if (headerBytes == 4)
+          if (headerBytes == UPDATE_HEADER_SIZE)
           {
-            if (firmwareSize == 0 || firmwareSize > APP_MAX_SIZE)
+            if (firmwareSize == 0U || firmwareSize > APP_MAX_SIZE)
             {
+              HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_SET);
               ReportStatus(BL_STATUS_ERROR);
               ResetTransferState();
               break;
             }
 
             HAL_GPIO_WritePin(GPIOB, LD2_Pin | LD3_Pin, GPIO_PIN_RESET);
-            appImageIncomplete = 1;
+            appImageValid = 0;
 
-            /* Erase all 480 application pages (takes several seconds; the
-               host is NAKed meanwhile because we haven't re-armed the OUT
-               endpoint yet) */
+            /* Erase all 479 application pages + metadata page (takes several
+               seconds; the host is NAKed meanwhile because we haven't re-armed
+               the OUT endpoint yet) */
             if (EraseApplicationFlash() != HAL_OK)
             {
               HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_SET);
@@ -219,10 +262,10 @@ int main(void)
       discardPacket = 0;
     }
 
-    /* User button: launch the application, unless a transfer is in progress
-       or the last one left the application region partially written */
+    /* User button: launch the application ONLY if no transfer is active
+       and the installed flash image passed whole-image CRC-32 verification */
     if (HAL_GPIO_ReadPin(B1_GPIO_Port, B1_Pin) == GPIO_PIN_SET &&
-        !updateMode && !appImageIncomplete)
+        !updateMode && appImageValid)
     {
       JumpToApplication();
     }
@@ -287,7 +330,6 @@ void SystemClock_Config(void)
   */
 static void MX_LPUART1_UART_Init(void)
 {
-
   /* USER CODE BEGIN LPUART1_Init 0 */
 
   /* USER CODE END LPUART1_Init 0 */
@@ -311,7 +353,6 @@ static void MX_LPUART1_UART_Init(void)
   /* USER CODE BEGIN LPUART1_Init 2 */
 
   /* USER CODE END LPUART1_Init 2 */
-
 }
 
 /**
@@ -405,7 +446,7 @@ static HAL_StatusTypeDef EraseApplicationFlash(void)
         return HAL_ERROR;
     }
 
-    // Erase application pages in Bank 2
+    // Erase application pages + metadata page (Page 255) in Bank 2
     erase.Banks = FLASH_BANK_2;
     erase.Page = 0;
     erase.NbPages = 256;
@@ -423,7 +464,7 @@ static HAL_StatusTypeDef ProgramFlashDoubleWord(void)
 {
     uint64_t data = 0;
 
-    // Make sure we stay inside application memory
+    // Make sure we stay inside application memory (excluding metadata page)
     if (flashAddress < APP_ADDRESS ||
         flashAddress > APP_END_ADDRESS - 8U ||
         (flashAddress % 8U) != 0)
@@ -451,9 +492,51 @@ static HAL_StatusTypeDef ProgramFlashDoubleWord(void)
     return HAL_OK;
 }
 
+/* Write verified image size and CRC-32 into the reserved metadata page.
+   Assumes flash is already unlocked and META_ADDRESS is erased. */
+static HAL_StatusTypeDef WriteAppMetadata(uint32_t size, uint32_t crc)
+{
+    uint64_t dw0 = ((uint64_t)size << 32) | (uint64_t)META_MAGIC;
+    uint64_t dw1 = (uint64_t)crc;
+
+    if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_DOUBLEWORD,
+                          META_ADDRESS, dw0) != HAL_OK)
+    {
+        return HAL_ERROR;
+    }
+
+    if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_DOUBLEWORD,
+                          META_ADDRESS + 8U, dw1) != HAL_OK)
+    {
+        return HAL_ERROR;
+    }
+
+    return HAL_OK;
+}
+
+/* Re-verify the stored application image against the persistent metadata page */
+static uint8_t VerifyStoredApplication(void)
+{
+    const AppMetadata_t *meta = (const AppMetadata_t *)META_ADDRESS;
+
+    if (meta->magic != META_MAGIC)
+    {
+        return 0;
+    }
+
+    if (meta->size == 0U || meta->size > APP_MAX_SIZE)
+    {
+        return 0;
+    }
+
+    uint32_t computedCrc = Crc32((const uint8_t *)APP_ADDRESS, meta->size);
+    return (computedCrc == meta->crc) ? 1U : 0U;
+}
+
 static void ResetTransferState(void)
 {
     firmwareSize = 0;
+    expectedImageCrc = 0;
     headerBytes = 0;
     bytesReceived = 0;
     updateMode = 0;
@@ -529,10 +612,25 @@ static uint8_t HandlePacket(void)
 
     if (bytesReceived == firmwareSize)
     {
-        HAL_FLASH_Lock();
-        appImageIncomplete = 0;
-        HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_SET);
-        ReportStatus(BL_STATUS_DONE);
+        /* Recompute CRC-32 directly over the written flash memory */
+        uint32_t actualCrc = Crc32((const uint8_t *)APP_ADDRESS, firmwareSize);
+
+        if (actualCrc == expectedImageCrc &&
+            WriteAppMetadata(firmwareSize, expectedImageCrc) == HAL_OK)
+        {
+            HAL_FLASH_Lock();
+            appImageValid = 1;
+            HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_SET);
+            ReportStatus(BL_STATUS_DONE);
+        }
+        else
+        {
+            HAL_FLASH_Lock();
+            appImageValid = 0;
+            HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_SET);
+            ReportStatus(BL_STATUS_ERROR);
+        }
+
         ResetTransferState();
         return 1;
     }
