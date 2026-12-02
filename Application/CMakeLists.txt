@@ -57,6 +57,19 @@ target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined symbols
 )
 
+# Optional firmware version override: cmake --preset Debug -DFAST_BLINK=1
+# (when unset, the default in Core/Src/main.c is used)
+if(DEFINED FAST_BLINK)
+    target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE FAST_BLINK=${FAST_BLINK})
+endif()
+
+# Post-build: raw binary image for the USB bootloader (written to 0x08010000)
+add_custom_command(TARGET ${CMAKE_PROJECT_NAME} POST_BUILD
+    COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:${CMAKE_PROJECT_NAME}>
+            ${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_PROJECT_NAME}.bin
+    COMMENT "Creating ${CMAKE_PROJECT_NAME}.bin"
+)
+
 # Remove wrong libob.a library dependency when using cpp files
 list(REMOVE_ITEM CMAKE_C_IMPLICIT_LINK_LIBRARIES ob)
 

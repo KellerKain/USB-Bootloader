@@ -4,12 +4,23 @@
 
 SPI_HandleTypeDef hspi1;
 
+/* Firmware version selector:
+ *   FAST_BLINK 0 -> v1.0, LD1 toggles every 500 ms (slow, "before" image)
+ *   FAST_BLINK 1 -> v2.0, LD1 toggles every 100 ms (fast, "after" image)
+ * Edit the default below, or override at configure time with
+ *   cmake --preset Debug -DFAST_BLINK=1                                    */
+#ifndef FAST_BLINK
 #define FAST_BLINK 0
+#endif
 
 #if FAST_BLINK
-#define BLINK_DELAY_MS 100
+#define BLINK_DELAY_MS   100
+#define VERSION_STRING   "VERSION 2.0"
+#define STATUS_STRING    "FIRMWARE UPDATED"
 #else
-#define BLINK_DELAY_MS 500
+#define BLINK_DELAY_MS   500
+#define VERSION_STRING   "VERSION 1.0"
+#define STATUS_STRING    "ORIGINAL FIRMWARE"
 #endif
 
 void SystemClock_Config(void);
@@ -34,11 +45,11 @@ int main(void)
     ILI9341_DrawHLine(10, 50, 220, ILI9341_COLOR_WHITE);
 
     // Display firmware version
-    ILI9341_DrawString(21, 100, "VERSION 2.0",
+    ILI9341_DrawString(21, 100, VERSION_STRING,
         ILI9341_COLOR_CYAN, ILI9341_COLOR_BLACK, 3);
 
     // Display application status
-    ILI9341_DrawString(24, 160, "FIRMWARE UPDATED",
+    ILI9341_DrawString(24, 160, STATUS_STRING,
         ILI9341_COLOR_CYAN, ILI9341_COLOR_BLACK, 2);
 
     // Display project information
@@ -47,8 +58,8 @@ int main(void)
 
     while (1)
     {
-        HAL_GPIO_TogglePin(LD2_GPIO_Port, LD2_Pin);
-        HAL_Delay(100);
+        HAL_GPIO_TogglePin(LD1_GPIO_Port, LD1_Pin);
+        HAL_Delay(BLINK_DELAY_MS);
     }
 }
 
@@ -60,16 +71,17 @@ static void MX_GPIO_Init(void)
 {
   GPIO_InitTypeDef GPIO_InitStruct = {0};
 
-  __HAL_RCC_GPIOB_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();   // LCD DC pin (PB10)
+  __HAL_RCC_GPIOC_CLK_ENABLE();   // LD1 (PC7)
 
-  HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(LD1_GPIO_Port, LD1_Pin, GPIO_PIN_RESET);
 
-  GPIO_InitStruct.Pin   = LD2_Pin;
+  GPIO_InitStruct.Pin   = LD1_Pin;
   GPIO_InitStruct.Mode  = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull  = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
 
-  HAL_GPIO_Init(LD2_GPIO_Port, &GPIO_InitStruct);
+  HAL_GPIO_Init(LD1_GPIO_Port, &GPIO_InitStruct);
 
   // Enable GPIO and SPI1 clocks
 __HAL_RCC_GPIOA_CLK_ENABLE();
