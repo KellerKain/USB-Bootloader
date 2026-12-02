@@ -38,6 +38,21 @@
 #define APP_PAGE_SIZE 2048U
 #define APP_START_PAGE 32U
 #define APP_PAGE_COUNT 480U
+
+/* One-byte status replies sent back to the PC over the CDC port */
+#define BL_STATUS_READY 'R'   /* app region erased, send the image  */
+#define BL_STATUS_DONE  'K'   /* whole image programmed             */
+#define BL_STATUS_ERROR 'E'   /* bad size, erase or program failure */
+#define BL_STATUS_ACK   'A'   /* chunk passed CRC/seq check, programmed */
+#define BL_STATUS_NAK   'N'   /* chunk rejected, PC should resend it    */
+
+/* Bonus C packet: seq (2) | len (2) | data (len) | crc32 (4), little-endian.
+   CHUNK_MAX is a multiple of 8 so every chunk but the last fills whole
+   double words. */
+#define CHUNK_MAX          256U
+#define PKT_HEADER_SIZE    4U
+#define PKT_CRC_SIZE       4U
+#define PKT_IDLE_TIMEOUT_MS 100U   /* drop a half-received packet after this */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -58,11 +73,19 @@ uint32_t firmwareSize = 0;
 uint32_t bytesReceived = 0;
 uint8_t headerBytes = 0;
 uint8_t updateMode = 0;
-uint8_t transferComplete = 0;
+uint8_t appImageIncomplete = 0;   /* set once the app region is erased, cleared
+                                     when a full image has been written */
 
 uint32_t flashAddress = APP_ADDRESS;
 uint8_t flashBuffer[8];
 uint8_t flashBufferIndex = 0;
+
+uint8_t packetBuffer[PKT_HEADER_SIZE + CHUNK_MAX + PKT_CRC_SIZE];
+uint32_t packetIndex = 0;
+uint16_t packetLength = 0;
+uint16_t expectedSeq = 0;
+uint8_t discardPacket = 0;      /* bad header: drop bytes until the line goes idle */
+uint32_t lastPacketTick = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -73,6 +96,10 @@ static void MX_LPUART1_UART_Init(void);
 static HAL_StatusTypeDef EraseApplicationFlash(void);
 static HAL_StatusTypeDef ProgramFlashDoubleWord(void);
 static void JumpToApplication(void);
+static void ResetTransferState(void);
+static void ReportStatus(uint8_t status);
+static uint8_t HandlePacket(void);
+static uint32_t Crc32(const uint8_t *data, uint32_t length);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -92,133 +119,113 @@ int main(void)
   MX_USB_DEVICE_Init();   /* Starts USB enumeration - your laptop will show a new
                               virtual COM port once this call returns. */
 
-  /* TODO (Requirement 1): Decide here how the bootloader knows a new firmware
-     image is about to arrive, versus just sitting idle until the user button
-     is pressed (Requirement 4). A timeout window measured from this point,
-     or a flag left behind by the application, are both reasonable options. */
+  /* Update protocol (see Python_Sender/send_firmware.py):
+       1. PC sends the image size as a 4-byte little-endian integer.
+       2. Bootloader erases the 480 application pages, replies 'R'.
+       3. PC sends the image as packets of up to 256 bytes, each with a
+          sequence number and CRC-32 (Bonus C). The bootloader checks the
+          packet BEFORE touching flash, then programs it and replies 'A',
+          or replies 'N' so the PC resends it.
+       4. After the last chunk (padded with 0xFF) the bootloader replies 'K'
+          and turns LD2 on. A flash failure replies 'E' and turns LD3 on.
+     The bootloader idles here until either a transfer starts or the User
+     button (B1) is pressed, which launches the installed application. */
 
   while (1)
   {
-    /* TODO (Requirement 1, continued): Incoming USB bytes do not show up here
-       automatically - they arrive in CDC_Receive_FS(), inside
-       USB_DEVICE/App/usbd_cdc_if.c, which CubeMX already generated for you.
-       You will need a way to get bytes from that callback into this loop
-       (for example, a shared buffer and a flag), or do your flash
-       programming directly from within that callback instead. Either way,
-       figure out how you'll recognize when the full image has arrived. */
-   if (usbDataReady)
-{
-    for (uint32_t i = 0; i < usbLength; i++)
+    /* CDC_Receive_FS() (usbd_cdc_if.c) copies each USB packet into
+       usbBuffer and sets usbDataReady; the OUT endpoint stays NAKed until
+       the packet is processed here, which paces the host automatically. */
+    if (usbDataReady)
     {
-        // Receive the 4-byte firmware size
+      for (uint32_t i = 0; i < usbLength; i++)
+      {
         if (headerBytes < 4)
         {
-            firmwareSize |= ((uint32_t)usbBuffer[i]
-                            << (8 * headerBytes));
+          /* Start of transfer: 4-byte little-endian image size */
+          firmwareSize |= ((uint32_t)usbBuffer[i] << (8 * headerBytes));
+          headerBytes++;
 
-            headerBytes++;
-
-            if (headerBytes == 4)
+          if (headerBytes == 4)
+          {
+            if (firmwareSize == 0 || firmwareSize > APP_MAX_SIZE)
             {
-                if (firmwareSize > 0 && firmwareSize <= APP_MAX_SIZE)
-                {
-                    transferComplete = 0;
-
-                    if (EraseApplicationFlash() == HAL_OK)
-                    {
-                        updateMode = 1;
-                        bytesReceived = 0;
-                        flashAddress = APP_ADDRESS;
-                        flashBufferIndex = 0;
-                    }
-                    else
-                    {
-                        updateMode = 0;
-                        HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_SET);
-                        break;
-                    }
-                }
-                else
-                {
-                    firmwareSize = 0;
-                    headerBytes = 0;
-                    break;
-                }
+              ReportStatus(BL_STATUS_ERROR);
+              ResetTransferState();
+              break;
             }
+
+            HAL_GPIO_WritePin(GPIOB, LD2_Pin | LD3_Pin, GPIO_PIN_RESET);
+            appImageIncomplete = 1;
+
+            /* Erase all 480 application pages (takes several seconds; the
+               host is NAKed meanwhile because we haven't re-armed the OUT
+               endpoint yet) */
+            if (EraseApplicationFlash() != HAL_OK)
+            {
+              HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_SET);
+              ReportStatus(BL_STATUS_ERROR);
+              ResetTransferState();
+              break;
+            }
+
+            updateMode = 1;
+            ReportStatus(BL_STATUS_READY);
+          }
         }
         else if (updateMode)
         {
-            // Store incoming firmware bytes
-            flashBuffer[flashBufferIndex++] = usbBuffer[i];
-            bytesReceived++;
+          lastPacketTick = HAL_GetTick();
+          if (discardPacket)
+          {
+            continue;
+          }
 
-            // Program every 8 bytes
-            if (flashBufferIndex == 8)
+          packetBuffer[packetIndex++] = usbBuffer[i];
+
+          if (packetIndex == PKT_HEADER_SIZE)
+          {
+            packetLength = packetBuffer[2] | (packetBuffer[3] << 8);
+            if (packetLength == 0 || packetLength > CHUNK_MAX)
             {
-                if (ProgramFlashDoubleWord() != HAL_OK)
-                {
-                    HAL_FLASH_Lock();
-                    updateMode = 0;
-                    HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_SET);
-                    break;
-                }
+              /* Header is garbage, so we can't tell where the packet ends.
+                 Ignore bytes until the PC goes quiet, then it will resend. */
+              discardPacket = 1;
+              packetIndex = 0;
             }
-
-            // Check if the transfer is complete
-            if (bytesReceived == firmwareSize)
+          }
+          else if (packetIndex == PKT_HEADER_SIZE + packetLength + PKT_CRC_SIZE)
+          {
+            packetIndex = 0;
+            if (HandlePacket())
             {
-                // Pad any remaining bytes
-                if (flashBufferIndex > 0)
-                {
-                    while (flashBufferIndex < 8)
-                    {
-                        flashBuffer[flashBufferIndex++] = 0xFF;
-                    }
-
-                    if (ProgramFlashDoubleWord() != HAL_OK)
-                    {
-                        HAL_FLASH_Lock();
-                        updateMode = 0;
-                        HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_SET);
-                        break;
-                    }
-                }
-
-                // Lock flash after programming
-                HAL_FLASH_Lock();
-
-                transferComplete = 1;
-                updateMode = 0;
-
-                HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_SET);
+              break;   /* transfer finished or failed, ignore the rest */
             }
+          }
         }
+      }
+
+      usbLength = 0;
+      usbDataReady = 0;
+      USBD_CDC_ReceivePacket(&hUsbDeviceFS);   /* re-arm for the next packet */
     }
 
-    usbLength = 0;
-    usbDataReady = 0;
-
-    USBD_CDC_ReceivePacket(&hUsbDeviceFS);
-}
-
-    /* TODO (Requirement 2): Once you have erased the application's flash
-       region and accumulated a full aligned double word of incoming bytes,
-       unlock the flash controller and program that double word starting at
-       0x08010000. Repeat until the entire image has been written, then lock
-       the flash controller again. */
-
-    /* TODO (Requirement 4): Check whether the User button (B1_Pin on GPIOC)
-       is pressed. If it is, relocate the vector table with SCB->VTOR, reset
-       the stack pointer using the application's initial MSP value, and
-       branch to the application's reset handler at 0x08010000 - this does
-       not require a completed firmware transfer first. */
-       if (HAL_GPIO_ReadPin(B1_GPIO_Port, B1_Pin) == GPIO_PIN_SET)
-{
-    if (!updateMode && (transferComplete || headerBytes == 0))
+    /* If a packet stopped arriving halfway (bytes lost), throw away the
+       partial packet so the PC's resend starts from a clean state */
+    if (updateMode && (packetIndex > 0 || discardPacket) &&
+        (HAL_GetTick() - lastPacketTick) > PKT_IDLE_TIMEOUT_MS)
     {
-        JumpToApplication();
+      packetIndex = 0;
+      discardPacket = 0;
     }
-}
+
+    /* User button: launch the application, unless a transfer is in progress
+       or the last one left the application region partially written */
+    if (HAL_GPIO_ReadPin(B1_GPIO_Port, B1_Pin) == GPIO_PIN_SET &&
+        !updateMode && !appImageIncomplete)
+    {
+      JumpToApplication();
+    }
   }
 }
 
@@ -382,6 +389,10 @@ static HAL_StatusTypeDef EraseApplicationFlash(void)
         return HAL_ERROR;
     }
 
+    // Clear error flags left over from reset/debugger (e.g. OPTVERR, PGSERR);
+    // any set flag makes the HAL erase/program calls fail
+    __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_ALL_ERRORS);
+
     // Erase application pages in Bank 1
     erase.TypeErase = FLASH_TYPEERASE_PAGES;
     erase.Banks = FLASH_BANK_1;
@@ -438,6 +449,131 @@ static HAL_StatusTypeDef ProgramFlashDoubleWord(void)
     flashBufferIndex = 0;
 
     return HAL_OK;
+}
+
+static void ResetTransferState(void)
+{
+    firmwareSize = 0;
+    headerBytes = 0;
+    bytesReceived = 0;
+    updateMode = 0;
+    flashAddress = APP_ADDRESS;
+    flashBufferIndex = 0;
+    packetIndex = 0;
+    packetLength = 0;
+    expectedSeq = 0;
+    discardPacket = 0;
+}
+
+/* Check a complete packet and program it. Returns 1 when the transfer is
+   over (finished or fatal error), 0 to keep receiving. */
+static uint8_t HandlePacket(void)
+{
+    uint16_t seq = packetBuffer[0] | (packetBuffer[1] << 8);
+    uint32_t crcIndex = PKT_HEADER_SIZE + packetLength;
+    uint32_t rxCrc = (uint32_t)packetBuffer[crcIndex] |
+                     ((uint32_t)packetBuffer[crcIndex + 1] << 8) |
+                     ((uint32_t)packetBuffer[crcIndex + 2] << 16) |
+                     ((uint32_t)packetBuffer[crcIndex + 3] << 24);
+    uint32_t remaining = firmwareSize - bytesReceived;
+    uint32_t expectedLen = (remaining < CHUNK_MAX) ? remaining : CHUNK_MAX;
+
+    // Validate everything before writing: flash can't be un-written
+    // without erasing, so a bad chunk must never reach it
+    if (Crc32(packetBuffer, crcIndex) != rxCrc)
+    {
+        ReportStatus(BL_STATUS_NAK);
+        return 0;
+    }
+
+    // Already programmed this one (our ACK got lost): ACK again, don't rewrite
+    if (expectedSeq > 0 && seq == expectedSeq - 1)
+    {
+        ReportStatus(BL_STATUS_ACK);
+        return 0;
+    }
+
+    if (seq != expectedSeq || packetLength != expectedLen)
+    {
+        ReportStatus(BL_STATUS_NAK);
+        return 0;
+    }
+
+    // Program the chunk 8 bytes at a time
+    for (uint32_t i = 0; i < packetLength; i++)
+    {
+        flashBuffer[flashBufferIndex++] = packetBuffer[PKT_HEADER_SIZE + i];
+        bytesReceived++;
+
+        // Pad the final partial double word with 0xFF
+        if (bytesReceived == firmwareSize)
+        {
+            while (flashBufferIndex < 8)
+            {
+                flashBuffer[flashBufferIndex++] = 0xFF;
+            }
+        }
+
+        if (flashBufferIndex == 8 && ProgramFlashDoubleWord() != HAL_OK)
+        {
+            HAL_FLASH_Lock();
+            HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_SET);
+            ReportStatus(BL_STATUS_ERROR);
+            ResetTransferState();
+            return 1;
+        }
+    }
+
+    expectedSeq++;
+    ReportStatus(BL_STATUS_ACK);
+
+    if (bytesReceived == firmwareSize)
+    {
+        HAL_FLASH_Lock();
+        appImageIncomplete = 0;
+        HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_SET);
+        ReportStatus(BL_STATUS_DONE);
+        ResetTransferState();
+        return 1;
+    }
+
+    return 0;
+}
+
+/* Standard CRC-32 (same result as Python's zlib.crc32) */
+static uint32_t Crc32(const uint8_t *data, uint32_t length)
+{
+    uint32_t crc = 0xFFFFFFFFU;
+
+    for (uint32_t i = 0; i < length; i++)
+    {
+        crc ^= data[i];
+        for (uint32_t bit = 0; bit < 8; bit++)
+        {
+            if (crc & 1U)
+            {
+                crc = (crc >> 1) ^ 0xEDB88320U;
+            }
+            else
+            {
+                crc >>= 1;
+            }
+        }
+    }
+
+    return ~crc;
+}
+
+static void ReportStatus(uint8_t status)
+{
+    static uint8_t txByte;   // must stay valid until the IN transfer finishes
+    uint32_t start = HAL_GetTick();
+
+    txByte = status;
+    while (CDC_Transmit_FS(&txByte, 1) == USBD_BUSY &&
+           (HAL_GetTick() - start) < 50U)
+    {
+    }
 }
 
 static void JumpToApplication(void)
