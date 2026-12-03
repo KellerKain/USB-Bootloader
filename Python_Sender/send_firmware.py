@@ -34,7 +34,7 @@ BOOTLOADER_VID = 0x0483
 BOOTLOADER_PID = 0x5740
 
 APP_MAX_SIZE = 960 * 1024
-CHUNK_SIZE = 256         # must match CHUNK_MAX in the bootloader
+CHUNK_SIZE = 128        # must match CHUNK_MAX in the bootloader
 ERASE_TIMEOUT_S = 30     # 480 page erases take roughly 10-12 s
 ACK_TIMEOUT_S = 1        # longer than the bootloader's 100 ms idle timeout
 MAX_TRIES = 5
