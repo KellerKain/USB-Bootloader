@@ -49,7 +49,7 @@
 /* Bonus C packet: seq (2) | len (2) | data (len) | crc32 (4), little-endian.
    CHUNK_MAX is a multiple of 8 so every chunk but the last fills whole
    double words. */
-#define CHUNK_MAX          256U
+#define CHUNK_MAX          128U
 #define PKT_HEADER_SIZE    4U
 #define PKT_CRC_SIZE       4U
 #define PKT_IDLE_TIMEOUT_MS 100U   /* drop a half-received packet after this */
@@ -566,16 +566,30 @@ static uint32_t Crc32(const uint8_t *data, uint32_t length)
 
 static void ReportStatus(uint8_t status)
 {
-    static uint8_t txByte;   // must stay valid until the IN transfer finishes
+    static uint8_t txByte;
+
+    USBD_CDC_HandleTypeDef *hcdc =
+        (USBD_CDC_HandleTypeDef *)hUsbDeviceFS.pClassData;
+
+    if (hcdc == NULL)
+    {
+        return;
+    }
+
     uint32_t start = HAL_GetTick();
 
-    txByte = status;
-    while (CDC_Transmit_FS(&txByte, 1) == USBD_BUSY &&
-           (HAL_GetTick() - start) < 50U)
+    // Wait for the previous USB transmission to finish
+    while (hcdc->TxState != 0U)
     {
+        if (HAL_GetTick() - start >= 100U)
+        {
+            return;
+        }
     }
-}
 
+    txByte = status;
+    CDC_Transmit_FS(&txByte, 1);
+}
 static void JumpToApplication(void)
 {
     uint32_t appStack = *(volatile uint32_t *)APP_ADDRESS;
