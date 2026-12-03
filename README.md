@@ -2,7 +2,7 @@
 
 A USB CDC bootloader for the NUCLEO-L496ZG-P. The bootloader receives a new application image from a Python script over USB, writes it to flash, and jumps to it when the USER button is pressed.
 
-**Demo video:** _add YouTube link here_
+**Demo video:** https://www.youtube.com/watch?v=0hbYX5GZXPU
 
 ## Repository layout
 
